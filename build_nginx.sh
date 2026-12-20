@@ -49,20 +49,138 @@ verify_signature() {
   fi
 }
 
-echo "Downloading and verifying nginx ${NGINX_VERSION}"
-download "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" "$NGINX_TARBALL"
-download "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz.asc" "$NGINX_SIGNATURE"
-download "https://nginx.org/keys/nginx_signing.key" "${WORK_DIR}/nginx_signing.key"
+NGINX_TRUSTED_FINGERPRINTS=(
+  "8540A6F18833A80E9C1653A42FD21310B49F6B46"
+  "573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"
+  "9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3"
+  "43387825DDB1BB97EC36BA5D007C8D7C15D87369"
+)
 
-if ! gpg --batch --show-keys --with-colons "${WORK_DIR}/nginx_signing.key" |
-  awk -F: '$1 == "fpr" { print $10 }' |
-  grep -Fxq "D6786CE303D9A9022998DC6CC8464D549AF75C0A"; then
-  echo "The nginx key file does not contain the pinned signing-key fingerprint" >&2
-  exit 1
+verify_signature() {
+  local signature=$1
+  local archive=$2
+  local trusted_fprs=("${@:3}")
+  local status_file="${WORK_DIR}/gpg-status"
+
+  gpg --batch --status-fd 1 --verify "$signature" "$archive" >"$status_file" 2>&1 || true
+  local valid_fpr
+  valid_fpr=$(awk '/^\[GNUPG:\] VALIDSIG / { print $3; exit }' "$status_file")
+
+  if [[ -z "$valid_fpr" ]]; then
+    echo "Signature verification did not produce VALIDSIG" >&2
+    cat "$status_file" >&2
+    return 1
+  fi
+
+  for fpr in "${trusted_fprs[@]}"; do
+    if [[ "$valid_fpr" == "$fpr" ]]; then
+      echo "Verified signature by trusted fingerprint: ${valid_fpr}"
+      return 0
+    fi
+  done
+
+  echo "Signature was valid, but signer ${valid_fpr} is not in the trusted fingerprint list" >&2
+  cat "$status_file" >&2
+  return 1
+}
+
+import_missing_trusted_keys() {
+  local keyring_file=$1
+  shift
+  local trusted_fprs=("$@")
+  local have_fprs
+
+  gpg --batch --import "$keyring_file" >/dev/null 2>&1 || true
+  have_fprs=$(gpg --batch --no-tty --list-keys --with-colons 2>/dev/null |
+    awk -F: '$1 == "fpr" { print $10 }')
+
+  for fpr in "${trusted_fprs[@]}"; do
+    if ! grep -Fxq "$fpr" <<<"$have_fprs"; then
+      echo "Trying to fetch missing nginx signing key: ${fpr}"
+      gpg --batch --no-tty --keyserver hkps://keys.openpgp.org \
+        --recv-keys "$fpr" >/dev/null 2>&1 || \
+      gpg --batch --no-tty --keyserver hkps://keyserver.ubuntu.com \
+        --recv-keys "$fpr" >/dev/null 2>&1 || true
+    fi
+  done
+
+  have_fprs=$(gpg --batch --no-tty --list-keys --with-colons 2>/dev/null |
+    awk -F: '$1 == "fpr" { print $10 }')
+  local missing=()
+  for fpr in "${trusted_fprs[@]}"; do
+    if ! grep -Fxq "$fpr" <<<"$have_fprs"; then
+      missing+=("$fpr")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "Missing trusted nginx signing keys: ${missing[*]}" >&2
+    return 1
+  fi
+}
+
+OPENSSL_TRUSTED_FINGERPRINTS=(
+  "B146647E45A7B33947AB226B2A2C87D161692D40"
+  "C46ED3F2CBEFDA1FDAADA44264ED7B1DCCE71CB2"
+)
+
+echo "Downloading and verifying OpenSSL ${OPENSSL_VERSION}"
+OPENSSL_RELEASE_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+OPENSSL_SOURCE_URL="https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz"
+
+if ! download "$OPENSSL_RELEASE_URL" "$OPENSSL_TARBALL"; then
+  echo "GitHub release archive unavailable; falling back to openssl.org/source"
+  download "$OPENSSL_SOURCE_URL" "$OPENSSL_TARBALL"
 fi
-gpg --batch --import "${WORK_DIR}/nginx_signing.key"
-verify_signature "$NGINX_SIGNATURE" "$NGINX_TARBALL" \
-  "D6786CE303D9A9022998DC6CC8464D549AF75C0A"
+if ! download "${OPENSSL_RELEASE_URL}.asc" "$OPENSSL_SIGNATURE"; then
+  echo "GitHub release signature unavailable; falling back to openssl.org/source"
+  download "${OPENSSL_SOURCE_URL}.asc" "$OPENSSL_SIGNATURE"
+fi
+
+OPENSSL_KEYS_URLS=(
+  "https://www.openssl.org/source/pubkeys.asc"
+  "https://www.openssl.org/community/otc/openssl-keys.asc"
+  "https://raw.githubusercontent.com/openssl/openssl/master/OPENSSL-KEYS.asc"
+)
+
+OPENSSL_KEYS_DOWNLOADED=0
+for url in "${OPENSSL_KEYS_URLS[@]}"; do
+  if download "$url" "${WORK_DIR}/openssl-keys.asc"; then
+    gpg --batch --import "${WORK_DIR}/openssl-keys.asc" >/dev/null 2>&1 || true
+    OPENSSL_KEYS_DOWNLOADED=1
+    break
+  fi
+done
+
+if [[ "$OPENSSL_KEYS_DOWNLOADED" != "1" ]]; then
+  echo "Could not download the official OpenSSL keyring; trying keyserver"
+fi
+
+AVAILABLE_FPRS=$(gpg --batch --no-tty --list-keys --with-colons 2>/dev/null |
+  awk -F: '$1 == "fpr" { print $10 }')
+
+for fpr in "${OPENSSL_TRUSTED_FINGERPRINTS[@]}"; do
+  if ! grep -Fxq "$fpr" <<<"$AVAILABLE_FPRS"; then
+    echo "Fetching missing OpenSSL key ${fpr} from keyserver"
+    gpg --batch --no-tty --keyserver hkps://keys.openpgp.org \
+      --recv-keys "$fpr" >/dev/null 2>&1 || \
+    gpg --batch --no-tty --keyserver hkps://keyserver.ubuntu.com \
+      --recv-keys "$fpr" >/dev/null 2>&1 || true
+  fi
+done
+
+AVAILABLE_FPRS=$(gpg --batch --no-tty --list-keys --with-colons 2>/dev/null |
+  awk -F: '$1 == "fpr" { print $10 }')
+
+for fpr in "${OPENSSL_TRUSTED_FINGERPRINTS[@]}"; do
+  if ! grep -Fxq "$fpr" <<<"$AVAILABLE_FPRS"; then
+    echo "Missing trusted OpenSSL signing key: ${fpr}" >&2
+    echo "Available fingerprints:" >&2
+    printf '  %s\n' $AVAILABLE_FPRS >&2
+    exit 1
+  fi
+done
+
+verify_signature "$OPENSSL_SIGNATURE" "$OPENSSL_TARBALL" "${OPENSSL_TRUSTED_FINGERPRINTS[@]}"
 
 echo "Downloading and verifying OpenSSL ${OPENSSL_VERSION}"
 OPENSSL_RELEASE_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
