@@ -1,0 +1,54 @@
+name: Build nginx and OpenSSL
+
+on:
+  workflow_dispatch:
+    inputs:
+      nginx_version:
+        description: nginx version to build (for example 1.31.9)
+        required: true
+        type: string
+      openssl_version:
+        description: OpenSSL version to build (for example 4.0.3)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc make perl git \
+            libpcre2-dev zlib1g-dev libcrypt-dev \
+            gnupg curl ca-certificates
+
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Build and verify
+        env:
+          NGINX_VERSION: ${{ inputs.nginx_version }}
+          OPENSSL_VERSION: ${{ inputs.openssl_version }}
+        run: ./build_nginx.sh "$NGINX_VERSION" "$OPENSSL_VERSION"
+
+      - name: Print build manifest
+        env:
+          NGINX_VERSION: ${{ inputs.nginx_version }}
+          OPENSSL_VERSION: ${{ inputs.openssl_version }}
+        run: |
+          cat "dist/nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}/MANIFEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nginx-build-${{ inputs.nginx_version }}-openssl-${{ inputs.openssl_version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
