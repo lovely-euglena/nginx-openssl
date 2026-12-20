@@ -38,27 +38,6 @@ download() {
 verify_signature() {
   local signature=$1
   local archive=$2
-  local fingerprint=$3
-  local status_file="${WORK_DIR}/gpg-status"
-
-  gpg --batch --status-fd 1 --verify "$signature" "$archive" >"$status_file"
-  if ! grep -Fq "[GNUPG:] VALIDSIG ${fingerprint}" "$status_file"; then
-    echo "Signature was valid, but not from the pinned key ${fingerprint}" >&2
-    cat "$status_file" >&2
-    return 1
-  fi
-}
-
-NGINX_TRUSTED_FINGERPRINTS=(
-  "8540A6F18833A80E9C1653A42FD21310B49F6B46"
-  "573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"
-  "9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3"
-  "43387825DDB1BB97EC36BA5D007C8D7C15D87369"
-)
-
-verify_signature() {
-  local signature=$1
-  local archive=$2
   local trusted_fprs=("${@:3}")
   local status_file="${WORK_DIR}/gpg-status"
 
@@ -118,6 +97,21 @@ import_missing_trusted_keys() {
   fi
 }
 
+NGINX_TRUSTED_FINGERPRINTS=(
+  "8540A6F18833A80E9C1653A42FD21310B49F6B46"
+  "573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"
+  "9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3"
+  "43387825DDB1BB97EC36BA5D007C8D7C15D87369"
+)
+
+echo "Downloading and verifying nginx ${NGINX_VERSION}"
+download "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" "$NGINX_TARBALL"
+download "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz.asc" "$NGINX_SIGNATURE"
+download "https://nginx.org/keys/nginx_signing.key" "${WORK_DIR}/nginx_signing.key"
+
+import_missing_trusted_keys "${WORK_DIR}/nginx_signing.key" "${NGINX_TRUSTED_FINGERPRINTS[@]}"
+verify_signature "$NGINX_SIGNATURE" "$NGINX_TARBALL" "${NGINX_TRUSTED_FINGERPRINTS[@]}"
+
 OPENSSL_TRUSTED_FINGERPRINTS=(
   "B146647E45A7B33947AB226B2A2C87D161692D40"
   "C46ED3F2CBEFDA1FDAADA44264ED7B1DCCE71CB2"
@@ -144,7 +138,7 @@ OPENSSL_KEYS_URLS=(
 
 OPENSSL_KEYS_DOWNLOADED=0
 for url in "${OPENSSL_KEYS_URLS[@]}"; do
-  if download "$url" "${WORK_DIR}/openssl-keys.asc"; then
+  if curl -fsSL --retry 2 "$url" -o "${WORK_DIR}/openssl-keys.asc" 2>/dev/null; then
     gpg --batch --import "${WORK_DIR}/openssl-keys.asc" >/dev/null 2>&1 || true
     OPENSSL_KEYS_DOWNLOADED=1
     break
@@ -181,29 +175,6 @@ for fpr in "${OPENSSL_TRUSTED_FINGERPRINTS[@]}"; do
 done
 
 verify_signature "$OPENSSL_SIGNATURE" "$OPENSSL_TARBALL" "${OPENSSL_TRUSTED_FINGERPRINTS[@]}"
-
-echo "Downloading and verifying OpenSSL ${OPENSSL_VERSION}"
-OPENSSL_RELEASE_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
-OPENSSL_SOURCE_URL="https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz"
-if ! download "$OPENSSL_RELEASE_URL" "$OPENSSL_TARBALL"; then
-  echo "GitHub release archive unavailable; falling back to openssl.org/source"
-  download "$OPENSSL_SOURCE_URL" "$OPENSSL_TARBALL"
-fi
-if ! download "${OPENSSL_RELEASE_URL}.asc" "$OPENSSL_SIGNATURE"; then
-  echo "GitHub release signature unavailable; falling back to openssl.org/source"
-  download "${OPENSSL_SOURCE_URL}.asc" "$OPENSSL_SIGNATURE"
-fi
-download "https://www.openssl.org/source/openssl-keys.asc" "${WORK_DIR}/openssl-keys.asc"
-
-OPENSSL_SIGNING_FINGERPRINT="C46ED3F2CBEFDA1FDAADA44264ED7B1DCCE71CB2"
-if ! gpg --batch --show-keys --with-colons "${WORK_DIR}/openssl-keys.asc" |
-  awk -F: '$1 == "fpr" { print $10 }' |
-  grep -Fxq "$OPENSSL_SIGNING_FINGERPRINT"; then
-  echo "The official OpenSSL keyring does not contain the pinned release-signing key" >&2
-  exit 1
-fi
-gpg --batch --import "${WORK_DIR}/openssl-keys.asc"
-verify_signature "$OPENSSL_SIGNATURE" "$OPENSSL_TARBALL" "$OPENSSL_SIGNING_FINGERPRINT"
 
 NGINX_TARBALL_SHA256=$(sha256sum "$NGINX_TARBALL" | awk '{ print $1 }')
 OPENSSL_TARBALL_SHA256=$(sha256sum "$OPENSSL_TARBALL" | awk '{ print $1 }')
