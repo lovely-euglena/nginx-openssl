@@ -1,19 +1,18 @@
 # nginx + OpenSSL build
 
-This repository builds nginx and OpenSSL from freshly downloaded source archives in an `ubuntu:26.04` container. Both archives must pass GPG signature verification before compilation. Every workflow run starts from scratch; no build cache is used. It does not deploy to a server and requires no repository secrets.
+This repository checks upstream releases daily and builds nginx and OpenSSL from freshly downloaded source archives in an `ubuntu:26.04` container. It tracks the latest nginx mainline release (odd minor version) and latest stable OpenSSL 4.x release. Both archives must pass GPG signature verification before compilation. Each build starts from scratch without a build cache.
 
-The OpenSSL archive and detached signature are fetched from the GitHub release first. If either is unavailable, the build falls back to the corresponding file under `openssl.org/source`; signature verification remains mandatory.
+The OpenSSL archive and detached signature are fetched from the GitHub release first. If either is unavailable, the build falls back to the corresponding file under `openssl.org/source`; signature verification remains mandatory. No SSH deployment or repository secrets are used. Release publishing uses the workflow's built-in `GITHUB_TOKEN` with `contents: write`.
 
-## Run a build
+## Automatic updates and releases
 
-1. Open **Actions → Build nginx and OpenSSL → Run workflow**.
-2. Enter both required versions, such as nginx `1.31.9` and OpenSSL `4.0.3`.
-3. Wait for the workflow to finish successfully. The job summary includes the `MANIFEST`.
-4. Download the artifact named `nginx-build-<nginx-version>-openssl-<openssl-version>` from the workflow run. Artifacts are retained for 90 days.
+The **Check upstream and build release** workflow runs daily at 03:17 UTC. It can also be started manually from **Actions → Check upstream and build release → Run workflow** to check immediately. If the latest version pair already has a published release, the workflow skips compilation. A new pair triggers fresh source downloads, signature verification, compilation and tests; on success, the package and its SHA256 sidecar are published to the [Releases page](https://github.com/lovely-euglena/nginx-openssl/releases).
 
-The downloaded artifact contains one top-level package directory with `nginx`, `openssl-<version>/`, `MANIFEST`, and `SHA256SUMS`. Extract it and enter that package directory, then verify the checksums:
+Download `nginx-build-<nginx-version>-openssl-<openssl-version>.tar.gz` and its `.sha256` file from the Release. Verify the archive, extract it, and verify the contents:
 
 ```sh
+sha256sum --check nginx-build-<nginx-version>-openssl-<openssl-version>.tar.gz.sha256
+tar -xzf nginx-build-<nginx-version>-openssl-<openssl-version>.tar.gz
 cd nginx-build-<nginx-version>-openssl-<openssl-version>
 sha256sum --check SHA256SUMS
 ```
@@ -22,7 +21,7 @@ sha256sum --check SHA256SUMS
 
 Run these commands as an administrator on the target server. Replace version placeholders with the values from the downloaded artifact.
 
-1. Download the artifact from the Actions run and extract it. Enter its top-level package directory.
+1. Download the `.tar.gz` Release asset, verify its `.sha256` sidecar, extract it, and enter the package directory.
 2. Back up the current binary and configuration, and record the old OpenSSL installation directory. Do not remove any old `/opt/openssl-*` directory yet:
 
    ```sh

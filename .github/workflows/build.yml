@@ -1,19 +1,16 @@
-name: Build nginx and OpenSSL
+name: Check upstream and build release
 
 on:
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
-    inputs:
-      nginx_version:
-        description: nginx version to build (for example 1.31.9)
-        required: true
-        type: string
-      openssl_version:
-        description: OpenSSL version to build (for example 4.0.3)
-        required: true
-        type: string
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: upstream-release
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -21,34 +18,138 @@ jobs:
     container:
       image: ubuntu:26.04
     steps:
-      - name: Install build dependencies
+      - name: Install build and release dependencies
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             gcc make perl git \
             libpcre2-dev zlib1g-dev libcrypt-dev \
-            gnupg curl ca-certificates
+            gnupg curl ca-certificates gh jq
 
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Build and verify
+      - name: Resolve upstream versions
+        id: versions
         env:
-          NGINX_VERSION: ${{ inputs.nginx_version }}
-          OPENSSL_VERSION: ${{ inputs.openssl_version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+
+          # nginx uses odd-numbered minor versions for its mainline branch.
+          NGINX_VERSION=$(
+            curl --fail --location --retry 3 --silent --show-error https://nginx.org/download/ |
+              grep -oE 'nginx-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' |
+              sed -E 's/^nginx-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$/\1/' |
+              awk -F. '$2 % 2 == 1' |
+              sort -Vu |
+              tail -n 1
+          )
+          if [[ -z "$NGINX_VERSION" ]]; then
+            echo "Could not resolve the latest nginx mainline version" >&2
+            exit 1
+          fi
+
+          OPENSSL_VERSION=$(
+            curl --fail --location --retry 3 --silent --show-error \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/openssl/openssl/releases?per_page=100" |
+              jq -er '
+                [.[] |
+                  select(.draft == false and .prerelease == false) |
+                  .tag_name |
+                  select(test("^openssl-4\\.[0-9]+\\.[0-9]+$"))] |
+                first |
+                sub("^openssl-"; "")
+              '
+          )
+          if [[ -z "$OPENSSL_VERSION" ]]; then
+            echo "Could not resolve the latest stable OpenSSL 4.x version" >&2
+            exit 1
+          fi
+
+          RELEASE_TAG="nginx-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
+          echo "nginx_version=${NGINX_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "openssl_version=${OPENSSL_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+          if CURRENT_DRAFT=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$CURRENT_DRAFT" == "false" ]]; then
+              echo "needs_build=false" >> "$GITHUB_OUTPUT"
+              echo "Release ${RELEASE_TAG} already exists; no build is needed."
+              exit 0
+            fi
+          fi
+
+          echo "needs_build=true" >> "$GITHUB_OUTPUT"
+          echo "New version pair: nginx ${NGINX_VERSION}, OpenSSL ${OPENSSL_VERSION}"
+
+      - name: Build and verify
+        if: steps.versions.outputs.needs_build == 'true'
+        env:
+          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
         run: ./build_nginx.sh "$NGINX_VERSION" "$OPENSSL_VERSION"
 
-      - name: Print build manifest
+      - name: Package release assets
+        if: steps.versions.outputs.needs_build == 'true'
         env:
-          NGINX_VERSION: ${{ inputs.nginx_version }}
-          OPENSSL_VERSION: ${{ inputs.openssl_version }}
+          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
         run: |
-          cat "dist/nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}/MANIFEST" >> "$GITHUB_STEP_SUMMARY"
+          set -Eeuo pipefail
+          PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
+          ARCHIVE="${PACKAGE_NAME}.tar.gz"
+          tar -C dist -czf "dist/${ARCHIVE}" "$PACKAGE_NAME"
+          (cd dist && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: nginx-build-${{ inputs.nginx_version }}-openssl-${{ inputs.openssl_version }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 90
+      - name: Publish GitHub Release
+        if: steps.versions.outputs.needs_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
+          RELEASE_TAG: ${{ steps.versions.outputs.release_tag }}
+        run: |
+          set -Eeuo pipefail
+          PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
+          ARCHIVE="${PACKAGE_NAME}.tar.gz"
+          RELEASE_TITLE="nginx ${NGINX_VERSION} + OpenSSL ${OPENSSL_VERSION}"
+
+          if CURRENT_DRAFT=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$CURRENT_DRAFT" == "false" ]]; then
+              echo "Release ${RELEASE_TAG} was published by another run; leaving it unchanged."
+              exit 0
+            fi
+            gh release delete "$RELEASE_TAG" --yes
+          fi
+
+          {
+            echo "Automated build for nginx ${NGINX_VERSION} and OpenSSL ${OPENSSL_VERSION}."
+            echo
+            cat "dist/${PACKAGE_NAME}/MANIFEST"
+          } > "$RUNNER_TEMP/release-notes.md"
+
+          gh release create "$RELEASE_TAG" \
+            "dist/${ARCHIVE}" \
+            "dist/${ARCHIVE}.sha256" \
+            --title "$RELEASE_TITLE" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --draft
+          gh release edit "$RELEASE_TAG" --draft=false
+
+      - name: Write job summary
+        env:
+          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
+          NEEDS_BUILD: ${{ steps.versions.outputs.needs_build }}
+        run: |
+          if [[ "$NEEDS_BUILD" == "true" ]]; then
+            cat "dist/nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}/MANIFEST" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+            echo "Published GitHub Release assets: \`nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}.tar.gz\` and its SHA256 file." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No upstream update: nginx ${NGINX_VERSION} and OpenSSL ${OPENSSL_VERSION} are already released." >> "$GITHUB_STEP_SUMMARY"
+          fi
