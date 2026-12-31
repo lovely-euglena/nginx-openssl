@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     container:
       image: ubuntu:26.04
@@ -104,6 +105,56 @@ jobs:
           ARCHIVE="${PACKAGE_NAME}.tar.gz"
           tar -C dist -czf "dist/${ARCHIVE}" "$PACKAGE_NAME"
           (cd dist && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+
+      - name: Commit build log and tag release
+        if: steps.versions.outputs.needs_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
+          RELEASE_TAG: ${{ steps.versions.outputs.release_tag }}
+        run: |
+          set -Eeuo pipefail
+          PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
+          RELEASE_TITLE="nginx ${NGINX_VERSION} + OpenSSL ${OPENSSL_VERSION}"
+          LOG_ENTRY_HEADER="## ${RELEASE_TAG}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! grep -Fqx "$LOG_ENTRY_HEADER" build_log.md; then
+            {
+              printf '%s\n\n' "$LOG_ENTRY_HEADER"
+              cat "dist/${PACKAGE_NAME}/MANIFEST"
+              printf '\n'
+            } >> build_log.md
+            git add build_log.md
+            git commit -m "Record build for ${RELEASE_TAG}"
+            git push origin HEAD:main
+          fi
+
+          LOG_COMMIT=$(git log -S"$LOG_ENTRY_HEADER" -1 --format=%H -- build_log.md)
+          if [[ -z "$LOG_COMMIT" ]]; then
+            echo "Could not find the build log commit for ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
+          if CURRENT_DRAFT=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$CURRENT_DRAFT" == "false" ]]; then
+              echo "Release ${RELEASE_TAG} was published by another run; leaving it unchanged."
+              exit 0
+            fi
+            gh release delete "$RELEASE_TAG" --yes
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            git push origin ":refs/tags/${RELEASE_TAG}"
+          fi
+          if git show-ref --verify --quiet "refs/tags/${RELEASE_TAG}"; then
+            git tag --delete "$RELEASE_TAG"
+          fi
+          git tag --annotate "$RELEASE_TAG" "$LOG_COMMIT" --message "$RELEASE_TITLE"
+          git push origin "refs/tags/${RELEASE_TAG}"
 
       - name: Publish GitHub Release
         if: steps.versions.outputs.needs_build == 'true'

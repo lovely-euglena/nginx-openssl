@@ -335,8 +335,10 @@ EOF
 
 (
   cd "$PACKAGE_DIR"
-  find "openssl-${OPENSSL_VERSION}" -type f -print0
-  printf '%s\0' nginx MANIFEST
-) | sort -z | xargs -0 sha256sum >"${PACKAGE_DIR}/SHA256SUMS"
+  {
+    find "openssl-${OPENSSL_VERSION}" -type f -print0
+    printf '%s\0' nginx MANIFEST
+  } | sort -z | xargs -0 sha256sum
+) >"${PACKAGE_DIR}/SHA256SUMS"
 
 echo "Created ${PACKAGE_DIR}"
