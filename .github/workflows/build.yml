@@ -30,6 +30,9 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
+      - name: Trust the checkout directory in the build container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Resolve upstream versions
         id: versions
         env:
