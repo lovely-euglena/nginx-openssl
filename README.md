@@ -6,7 +6,7 @@ The OpenSSL archive and detached signature are fetched from the GitHub release f
 
 ## Automatic updates and releases
 
-The **Check upstream and build release** workflow runs daily at 03:17 UTC. It can also be started manually from **Actions → Check upstream and build release → Run workflow** to check immediately. If the latest version pair already has a published release, the workflow skips compilation. A new pair triggers fresh source downloads, signature verification, compilation and tests; on success, the package and its SHA256 sidecar are published to the [Releases page](https://github.com/lovely-euglena/nginx-openssl/releases).
+The **Check upstream and build release** workflow runs daily at 03:17 UTC on `main`. It can also be started manually from **Actions → Check upstream and build release → Run workflow** on `main` to check immediately. If the latest version pair already has a published release, the workflow skips compilation. A new pair triggers fresh source downloads, signature verification, compilation and tests. On success, the workflow appends the build manifest to [`build_log.md`](build_log.md), commits and pushes that record to `main`, creates the version tag on that commit, and publishes the package and its SHA256 sidecar to the [Releases page](https://github.com/lovely-euglena/nginx-openssl/releases).
 
 Download `nginx-build-<nginx-version>-openssl-<openssl-version>.tar.gz` and its `.sha256` file from the Release. Verify the archive, extract it, and verify the contents:
 
