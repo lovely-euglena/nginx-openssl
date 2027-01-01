@@ -1,21 +1,26 @@
-# nginx + OpenSSL build
+# nginx + OpenSSL + OpenSSH builds
 
-This repository checks upstream releases daily and builds nginx and OpenSSL from freshly downloaded source archives in an `ubuntu:26.04` container. It tracks the latest nginx mainline release (odd minor version) and latest stable OpenSSL 4.x release. Both archives must pass GPG signature verification before compilation. Each build starts from scratch without a build cache.
+This repository checks upstream releases daily and builds nginx, OpenSSL, and Portable OpenSSH for Ubuntu 22.04, 24.04, and 26.04, plus Windows 10 and 11 targets. Windows builds use GitHub-hosted Windows Server runners with Cygwin for the portable Unix builds, and also compile Microsoft's native Win32-OpenSSH from its maintained source repository. Windows 10 uses the Windows Server 2022 runner; Windows 11 uses Windows Server 2025. These are compatibility-target builds, not runners running desktop Windows 10/11.
 
-The OpenSSL archive and detached signature are fetched from the GitHub release first. If either is unavailable, the build falls back to the corresponding file under `openssl.org/source`; signature verification remains mandatory. No SSH deployment or repository secrets are used. Release publishing uses the workflow's built-in `GITHUB_TOKEN` with `contents: write`.
+The workflow tracks nginx mainline (odd minor versions), stable OpenSSL 4.x, and stable Portable OpenSSH tags. nginx and OpenSSL source archives must pass GPG signature verification before compilation. Builds start from scratch without a build cache. No SSH deployment or repository secrets are used; release publishing uses the workflow's built-in `GITHUB_TOKEN` with `contents: write`.
+
+The OpenSSL archive and detached signature are fetched from the GitHub release first. If either is unavailable, the build falls back to the corresponding file under `openssl.org/source`; signature verification remains mandatory.
 
 ## Automatic updates and releases
 
-The **Check upstream and build release** workflow runs daily at 03:17 UTC on `main`. It can also be started manually from **Actions → Check upstream and build release → Run workflow** on `main` to check immediately. If the latest version pair already has a published release, the workflow skips compilation. A new pair triggers fresh source downloads, signature verification, compilation and tests. On success, the workflow appends the build manifest to [`build_log.md`](build_log.md), commits and pushes that record to `main`, creates the version tag on that commit, and publishes the package and its SHA256 sidecar to the [Releases page](https://github.com/lovely-euglena/nginx-openssl/releases).
+The **Check upstream and build release** workflow runs daily at 03:17 UTC on `main`. It can also be started manually from **Actions → Check upstream and build release → Run workflow** on `main`. If the latest version set already has a published release, compilation is skipped. Otherwise, the workflow builds five platform packages, records the build in [`build_log.md`](build_log.md), creates a version tag, and publishes the packages and their SHA256 sidecars to the [Releases page](https://github.com/lovely-euglena/nginx-openssl/releases).
 
-Download `nginx-build-<nginx-version>-openssl-<openssl-version>.tar.gz` and its `.sha256` file from the Release. Verify the archive, extract it, and verify the contents:
+Each release includes one `nginx-build-...-<target>.tar.gz` package and matching `.sha256` file for each target (`ubuntu-22.04`, `ubuntu-24.04`, `ubuntu-26.04`, `windows-10`, and `windows-11`). Verify and inspect a package with:
 
 ```sh
-sha256sum --check nginx-build-<nginx-version>-openssl-<openssl-version>.tar.gz.sha256
-tar -xzf nginx-build-<nginx-version>-openssl-<openssl-version>.tar.gz
-cd nginx-build-<nginx-version>-openssl-<openssl-version>
+ASSET='nginx-build-<nginx>-openssl-<openssl>-openssh-<openssh>-ubuntu-24.04.tar.gz'
+sha256sum --check "$ASSET.sha256"
+tar -xzf "$ASSET"
+cd "${ASSET%.tar.gz}"
 sha256sum --check SHA256SUMS
 ```
+
+Linux packages contain nginx, the matching OpenSSL installation tree, and Portable OpenSSH under `openssh/usr/`. Windows packages contain native MSVC builds of nginx and OpenSSL, Cygwin-built Portable OpenSSH with its OpenSSL build and runtime DLLs, and Microsoft's native OpenSSH under `microsoft-openssh/`.
 
 ## Manually deploy on Ubuntu 26.04 x86_64
 
@@ -66,3 +71,7 @@ Run these commands as an administrator on the target server. Replace version pla
    sudo install -m 755 -o root -g root /usr/sbin/nginx.backup.<timestamp> /usr/sbin/nginx
    sudo systemctl restart nginx
    ```
+
+## Windows packages
+
+Windows packages contain native MSVC-built nginx and OpenSSL, Cygwin-built Portable OpenSSH, and Microsoft's native OpenSSH tools. The Portable OpenSSH executables need the bundled `cygwin-runtime/bin` and `portable-openssl-<version>` library directories on `PATH`; they are not native Windows builds. Microsoft's OpenSSH binaries are in `microsoft-openssh/` for manual installation or use.

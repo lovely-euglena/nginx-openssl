@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "Usage: $0 <nginx_version> <openssl_version>" >&2
+if [[ $# -ne 4 ]]; then
+  echo "Usage: $0 <nginx_version> <openssl_version> <openssh_tag> <build_target>" >&2
   exit 2
 fi
 
 NGINX_VERSION=$1
 OPENSSL_VERSION=$2
+OPENSSH_TAG=$3
+BUILD_TARGET=$4
 
 if [[ ! $NGINX_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.-]*)?$ ]]; then
   echo "Invalid nginx version: $NGINX_VERSION" >&2
@@ -17,6 +19,15 @@ if [[ ! $OPENSSL_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.-]*)?$ ]]; then
   echo "Invalid OpenSSL version: $OPENSSL_VERSION" >&2
   exit 2
 fi
+if [[ ! $OPENSSH_TAG =~ ^V_[0-9]+_[0-9]+_P[0-9]+$ ]]; then
+  echo "Invalid OpenSSH source tag: $OPENSSH_TAG" >&2
+  exit 2
+fi
+if [[ ! $BUILD_TARGET =~ ^[a-z0-9.-]+$ ]]; then
+  echo "Invalid build target: $BUILD_TARGET" >&2
+  exit 2
+fi
+OPENSSH_VERSION=$(sed -E 's/^V_([0-9]+)_([0-9]+)_P([0-9]+)$/\1.\2p\3/' <<<"$OPENSSH_TAG")
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 WORK_DIR=$(mktemp -d)
@@ -25,6 +36,7 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 SSL="/opt/openssl-${OPENSSL_VERSION}"
 NGINX_TARBALL="${WORK_DIR}/nginx-${NGINX_VERSION}.tar.gz"
 OPENSSL_TARBALL="${WORK_DIR}/openssl-${OPENSSL_VERSION}.tar.gz"
+OPENSSH_TARBALL="${WORK_DIR}/openssh-${OPENSSH_VERSION}.tar.gz"
 NGINX_SIGNATURE="${NGINX_TARBALL}.asc"
 OPENSSL_SIGNATURE="${OPENSSL_TARBALL}.asc"
 GNUPGHOME="${WORK_DIR}/gnupg"
@@ -178,9 +190,13 @@ verify_signature "$OPENSSL_SIGNATURE" "$OPENSSL_TARBALL" "${OPENSSL_TRUSTED_FING
 
 NGINX_TARBALL_SHA256=$(sha256sum "$NGINX_TARBALL" | awk '{ print $1 }')
 OPENSSL_TARBALL_SHA256=$(sha256sum "$OPENSSL_TARBALL" | awk '{ print $1 }')
+echo "Downloading OpenSSH portable ${OPENSSH_VERSION}"
+download "https://github.com/openssh/openssh-portable/archive/refs/tags/${OPENSSH_TAG}.tar.gz" "$OPENSSH_TARBALL"
+OPENSSH_TARBALL_SHA256=$(sha256sum "$OPENSSH_TARBALL" | awk '{ print $1 }')
 
 tar -xzf "$OPENSSL_TARBALL" -C "$WORK_DIR"
 tar -xzf "$NGINX_TARBALL" -C "$WORK_DIR"
+tar -xzf "$OPENSSH_TARBALL" -C "$WORK_DIR"
 
 echo "Building OpenSSL ${OPENSSL_VERSION}"
 cd "${WORK_DIR}/openssl-${OPENSSL_VERSION}"
@@ -278,25 +294,59 @@ if ! grep -Fq "built with OpenSSL ${OPENSSL_VERSION}" <<<"$NGINX_BUILD_INFO"; th
   echo "nginx build information does not report OpenSSL ${OPENSSL_VERSION}" >&2
   exit 1
 fi
+NGINX_BINARY_PATH="$PWD/objs/nginx"
+
+echo "Building OpenSSH portable ${OPENSSH_VERSION}"
+OPENSSH_SOURCE_DIR=$(find "$WORK_DIR" -maxdepth 1 -type d -name 'openssh-portable-*' -print -quit)
+if [[ -z "$OPENSSH_SOURCE_DIR" ]]; then
+  echo "Could not locate extracted OpenSSH source" >&2
+  exit 1
+fi
+cd "$OPENSSH_SOURCE_DIR"
+LDFLAGS="-Wl,-rpath,${SSL}/lib64" ./configure \
+  --prefix=/usr \
+  --sysconfdir=/etc/ssh \
+  --with-ssl-dir="$SSL" \
+  --with-zlib
+make -j"$(nproc)"
+OPENSSH_INSTALL_DIR="${WORK_DIR}/openssh-install"
+make install DESTDIR="$OPENSSH_INSTALL_DIR"
+OPENSSH_CLIENT="${OPENSSH_INSTALL_DIR}/usr/bin/ssh"
+if [[ ! -x "$OPENSSH_CLIENT" ]]; then
+  echo "OpenSSH client was not installed at the expected path" >&2
+  exit 1
+fi
+OPENSSH_VERSION_OUTPUT=$("$OPENSSH_CLIENT" -V 2>&1)
+printf '%s\n' "$OPENSSH_VERSION_OUTPUT"
+if ! grep -Fq "OpenSSH_${OPENSSH_VERSION}" <<<"$OPENSSH_VERSION_OUTPUT"; then
+  echo "Unexpected OpenSSH version: ${OPENSSH_VERSION_OUTPUT}" >&2
+  exit 1
+fi
 
 DIST_DIR="${ROOT}/dist"
-PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
+PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}-openssh-${OPENSSH_VERSION}-${BUILD_TARGET}"
 PACKAGE_DIR="${DIST_DIR}/${PACKAGE_NAME}"
 mkdir -p "$DIST_DIR"
 rm -rf -- "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR"
 cp -a "$SSL" "${PACKAGE_DIR}/openssl-${OPENSSL_VERSION}"
-install -m 755 objs/nginx "${PACKAGE_DIR}/nginx"
+install -m 755 "$NGINX_BINARY_PATH" "${PACKAGE_DIR}/nginx"
+cp -a "$OPENSSH_INSTALL_DIR/usr" "${PACKAGE_DIR}/openssh"
 NGINX_BINARY_SHA256=$(sha256sum "${PACKAGE_DIR}/nginx" | awk '{ print $1 }')
+OPENSSH_BINARY_SHA256=$(sha256sum "$OPENSSH_CLIENT" | awk '{ print $1 }')
 BUILD_COMMIT=${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}
 BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 cat >"${PACKAGE_DIR}/MANIFEST" <<EOF
+build_target: ${BUILD_TARGET}
 nginx_version: ${NGINX_VERSION}
 openssl_version: ${OPENSSL_VERSION}
+openssh_version: ${OPENSSH_VERSION}
 nginx_source_tarball_sha256: ${NGINX_TARBALL_SHA256}
 openssl_source_tarball_sha256: ${OPENSSL_TARBALL_SHA256}
+openssh_source_tarball_sha256: ${OPENSSH_TARBALL_SHA256}
 nginx_binary_sha256: ${NGINX_BINARY_SHA256}
+openssh_binary_sha256: ${OPENSSH_BINARY_SHA256}
 build_commit: ${BUILD_COMMIT}
 build_time_utc: ${BUILD_TIME}
 
@@ -337,6 +387,7 @@ EOF
   cd "$PACKAGE_DIR"
   {
     find "openssl-${OPENSSL_VERSION}" -type f -print0
+    find openssh -type f -print0
     printf '%s\0' nginx MANIFEST
   } | sort -z | xargs -0 sha256sum
 ) >"${PACKAGE_DIR}/SHA256SUMS"
