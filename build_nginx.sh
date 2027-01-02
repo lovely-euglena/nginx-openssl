@@ -323,7 +323,7 @@ if ! grep -Fq "OpenSSH_${OPENSSH_VERSION}" <<<"$OPENSSH_VERSION_OUTPUT"; then
   exit 1
 fi
 
-DIST_DIR="${ROOT}/dist"
+DIST_DIR="${ROOT}/dist/${BUILD_TARGET}"
 PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}-openssh-${OPENSSH_VERSION}-${BUILD_TARGET}"
 PACKAGE_DIR="${DIST_DIR}/${PACKAGE_NAME}"
 mkdir -p "$DIST_DIR"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+set -Eeuo
 
 if [[ $# -ne 6 ]]; then
   echo "Usage: $0 <nginx_version> <openssl_version> <openssh_tag> <win32_openssh_tag> <build_target> <build_commit>" >&2
