@@ -13,26 +13,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  resolve:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    container:
-      image: ubuntu:26.04
+    outputs:
+      nginx_version: ${{ steps.versions.outputs.nginx_version }}
+      openssl_version: ${{ steps.versions.outputs.openssl_version }}
+      openssh_tag: ${{ steps.versions.outputs.openssh_tag }}
+      openssh_version: ${{ steps.versions.outputs.openssh_version }}
+      win32_openssh_tag: ${{ steps.versions.outputs.win32_openssh_tag }}
+      win32_openssh_version: ${{ steps.versions.outputs.win32_openssh_version }}
+      release_tag: ${{ steps.versions.outputs.release_tag }}
+      needs_build: ${{ steps.versions.outputs.needs_build }}
     steps:
-      - name: Install build and release dependencies
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            gcc make perl git \
-            libpcre2-dev zlib1g-dev libcrypt-dev \
-            gnupg curl ca-certificates gh jq
-
-      - name: Check out source
-        uses: actions/checkout@v7
-
-      - name: Trust the checkout directory in the build container
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
       - name: Resolve upstream versions
         id: versions
         env:
@@ -40,7 +33,6 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          # nginx uses odd-numbered minor versions for its mainline branch.
           NGINX_VERSION=$(
             curl --fail --location --retry 3 --silent --show-error https://nginx.org/download/ |
               grep -oE 'nginx-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' |
@@ -69,15 +61,41 @@ jobs:
                 sub("^openssl-"; "")
               '
           )
-          if [[ -z "$OPENSSL_VERSION" ]]; then
-            echo "Could not resolve the latest stable OpenSSL 4.x version" >&2
+
+          OPENSSH_TAG=$(
+            gh api repos/openssh/openssh-portable/tags?per_page=100 --jq '.[].name' |
+              grep -E '^V_[0-9]+_[0-9]+_P[0-9]+$' |
+              sort -V |
+              tail -n 1
+          )
+          if [[ -z "$OPENSSH_TAG" ]]; then
+            echo "Could not resolve a stable OpenSSH portable source tag" >&2
             exit 1
           fi
+          OPENSSH_VERSION=$(sed -E 's/^V_([0-9]+)_([0-9]+)_P([0-9]+)$/\1.\2p\3/' <<<"$OPENSSH_TAG")
 
-          RELEASE_TAG="nginx-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
-          echo "nginx_version=${NGINX_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "openssl_version=${OPENSSL_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          WIN32_OPENSSH_TAG=$(
+            gh api repos/PowerShell/openssh-portable/tags?per_page=100 --jq '.[].name' |
+              grep -E '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' |
+              sort -V |
+              tail -n 1
+          )
+          if [[ -z "$WIN32_OPENSSH_TAG" ]]; then
+            echo "Could not resolve a stable Microsoft OpenSSH source tag" >&2
+            exit 1
+          fi
+          WIN32_OPENSSH_VERSION=${WIN32_OPENSSH_TAG#v}
+          RELEASE_TAG="nginx-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}-openssh-${OPENSSH_VERSION}-win32openssh-${WIN32_OPENSSH_VERSION}"
+
+          {
+            echo "nginx_version=${NGINX_VERSION}"
+            echo "openssl_version=${OPENSSL_VERSION}"
+            echo "openssh_tag=${OPENSSH_TAG}"
+            echo "openssh_version=${OPENSSH_VERSION}"
+            echo "win32_openssh_tag=${WIN32_OPENSSH_TAG}"
+            echo "win32_openssh_version=${WIN32_OPENSSH_VERSION}"
+            echo "release_tag=${RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
 
           if CURRENT_DRAFT=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
             if [[ "$CURRENT_DRAFT" == "false" ]]; then
@@ -88,47 +106,199 @@ jobs:
           fi
 
           echo "needs_build=true" >> "$GITHUB_OUTPUT"
-          echo "New version pair: nginx ${NGINX_VERSION}, OpenSSL ${OPENSSL_VERSION}"
+          echo "Release versions: nginx ${NGINX_VERSION}, OpenSSL ${OPENSSL_VERSION}, OpenSSH ${OPENSSH_VERSION}, Win32-OpenSSH ${WIN32_OPENSSH_VERSION}"
 
-      - name: Build and verify
-        if: steps.versions.outputs.needs_build == 'true'
-        env:
-          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
-          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
-        run: ./build_nginx.sh "$NGINX_VERSION" "$OPENSSL_VERSION"
+  ubuntu:
+    needs: resolve
+    if: needs.resolve.outputs.needs_build == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ubuntu-22.04
+            image: ubuntu:22.04
+          - target: ubuntu-24.04
+            image: ubuntu:24.04
+          - target: ubuntu-26.04
+            image: ubuntu:26.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc make perl git curl ca-certificates gnupg jq \
+            libpcre2-dev zlib1g-dev libcrypt-dev
 
-      - name: Package release assets
-        if: steps.versions.outputs.needs_build == 'true'
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Trust the checkout directory in the build container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build nginx, OpenSSL, and OpenSSH
         env:
-          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
-          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ needs.resolve.outputs.openssl_version }}
+          OPENSSH_TAG: ${{ needs.resolve.outputs.openssh_tag }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: ./build_nginx.sh "$NGINX_VERSION" "$OPENSSL_VERSION" "$OPENSSH_TAG" "$BUILD_TARGET"
+
+      - name: Package release asset
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ needs.resolve.outputs.openssl_version }}
+          OPENSSH_VERSION: ${{ needs.resolve.outputs.openssh_version }}
         run: |
           set -Eeuo pipefail
-          PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
+          PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}-openssh-${OPENSSH_VERSION}-${BUILD_TARGET}"
           ARCHIVE="${PACKAGE_NAME}.tar.gz"
-          tar -C dist -czf "dist/${ARCHIVE}" "$PACKAGE_NAME"
-          (cd dist && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
+          tar -C "dist/${BUILD_TARGET}" -czf "dist/${BUILD_TARGET}/${ARCHIVE}" "$PACKAGE_NAME"
+          (cd "dist/${BUILD_TARGET}" && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
 
-      - name: Commit build log and tag release
-        if: steps.versions.outputs.needs_build == 'true'
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/${{ matrix.target }}/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: resolve
+    if: needs.resolve.outputs.needs_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-10
+            runner: windows-2022
+          - target: windows-11
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Cygwin build tools
+        uses: cygwin/cygwin-install-action@v7
+        with:
+          install-dir: C:\cygwin
+          packages: |
+            autoconf
+            automake
+            ca-certificates
+            curl
+            gcc-core
+            gcc-g++
+            git
+            gnupg
+            gzip
+            libcrypt-devel
+            make
+            minires
+            minires-devel
+            openssl-devel
+            perl
+            pkg-config
+            tar
+            zlib-devel
+
+      - name: Build Cygwin Portable OpenSSH and prepare Windows sources
+        env:
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ needs.resolve.outputs.openssl_version }}
+          OPENSSH_TAG: ${{ needs.resolve.outputs.openssh_tag }}
+          WIN32_OPENSSH_TAG: ${{ needs.resolve.outputs.win32_openssh_tag }}
+          BUILD_TARGET: ${{ matrix.target }}
+        shell: C:\cygwin\bin\bash.exe --noprofile --norc -eo pipefail {0}
+        run: ./build_cygwin.sh "$NGINX_VERSION" "$OPENSSL_VERSION" "$OPENSSH_TAG" "$WIN32_OPENSSH_TAG" "$BUILD_TARGET"
+
+      - name: Install MSYS2 make for the nginx Windows build
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: make
+
+      - name: Build native Windows nginx and OpenSSL
+        env:
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ needs.resolve.outputs.openssl_version }}
+          BUILD_TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/build_windows.ps1" `
+            -NginxVersion $env:NGINX_VERSION `
+            -OpenSSLVersion $env:OPENSSL_VERSION `
+            -BuildTarget $env:BUILD_TARGET
+
+      - name: Build Microsoft's native OpenSSH
+        env:
+          WIN32_OPENSSH_TAG: ${{ needs.resolve.outputs.win32_openssh_tag }}
+          BUILD_TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:GITHUB_WORKSPACE "dist/$env:BUILD_TARGET/microsoft-openssh"
+          & "$env:GITHUB_WORKSPACE/build_win32_openssh.ps1" -Tag $env:WIN32_OPENSSH_TAG -OutputDirectory $output
+
+      - name: Package Windows build
+        env:
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ needs.resolve.outputs.openssl_version }}
+          OPENSSH_TAG: ${{ needs.resolve.outputs.openssh_tag }}
+          WIN32_OPENSSH_TAG: ${{ needs.resolve.outputs.win32_openssh_tag }}
+          BUILD_TARGET: ${{ matrix.target }}
+        shell: C:\cygwin\bin\bash.exe --noprofile --norc -eo pipefail {0}
+        run: ./package_windows.sh "$NGINX_VERSION" "$OPENSSL_VERSION" "$OPENSSH_TAG" "$WIN32_OPENSSH_TAG" "$BUILD_TARGET" "$GITHUB_SHA"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/${{ matrix.target }}/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [resolve, ubuntu, windows]
+    if: needs.resolve.outputs.needs_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Download platform builds
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Record build and publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
-          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
-          RELEASE_TAG: ${{ steps.versions.outputs.release_tag }}
+          NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
+          OPENSSL_VERSION: ${{ needs.resolve.outputs.openssl_version }}
+          OPENSSH_VERSION: ${{ needs.resolve.outputs.openssh_version }}
+          WIN32_OPENSSH_VERSION: ${{ needs.resolve.outputs.win32_openssh_version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           set -Eeuo pipefail
-          PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
-          RELEASE_TITLE="nginx ${NGINX_VERSION} + OpenSSL ${OPENSSL_VERSION}"
+          RELEASE_TITLE="nginx ${NGINX_VERSION} + OpenSSL ${OPENSSL_VERSION} + OpenSSH ${OPENSSH_VERSION}"
           LOG_ENTRY_HEADER="## ${RELEASE_TAG}"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           if ! grep -Fqx "$LOG_ENTRY_HEADER" build_log.md; then
             {
               printf '%s\n\n' "$LOG_ENTRY_HEADER"
-              cat "dist/${PACKAGE_NAME}/MANIFEST"
+              printf 'nginx_version: %s\nopenssl_version: %s\nopenssh_portable_version: %s\nwin32_openssh_version: %s\n' \
+                "$NGINX_VERSION" "$OPENSSL_VERSION" "$OPENSSH_VERSION" "$WIN32_OPENSSH_VERSION"
+              printf 'build_targets: Ubuntu 22.04, Ubuntu 24.04, Ubuntu 26.04, Windows 10, Windows 11\n\n'
+              find dist -maxdepth 1 -type f -name '*.tar.gz' -printf '%f\n' | sort
               printf '\n'
             } >> build_log.md
             git add build_log.md
@@ -159,51 +329,8 @@ jobs:
           git tag --annotate "$RELEASE_TAG" "$LOG_COMMIT" --message "$RELEASE_TITLE"
           git push origin "refs/tags/${RELEASE_TAG}"
 
-      - name: Publish GitHub Release
-        if: steps.versions.outputs.needs_build == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
-          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
-          RELEASE_TAG: ${{ steps.versions.outputs.release_tag }}
-        run: |
-          set -Eeuo pipefail
-          PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}"
-          ARCHIVE="${PACKAGE_NAME}.tar.gz"
-          RELEASE_TITLE="nginx ${NGINX_VERSION} + OpenSSL ${OPENSSL_VERSION}"
-
-          if CURRENT_DRAFT=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
-            if [[ "$CURRENT_DRAFT" == "false" ]]; then
-              echo "Release ${RELEASE_TAG} was published by another run; leaving it unchanged."
-              exit 0
-            fi
-            gh release delete "$RELEASE_TAG" --yes
-          fi
-
-          {
-            echo "Automated build for nginx ${NGINX_VERSION} and OpenSSL ${OPENSSL_VERSION}."
-            echo
-            cat "dist/${PACKAGE_NAME}/MANIFEST"
-          } > "$RUNNER_TEMP/release-notes.md"
-
-          gh release create "$RELEASE_TAG" \
-            "dist/${ARCHIVE}" \
-            "dist/${ARCHIVE}.sha256" \
+          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/*.sha256 \
             --title "$RELEASE_TITLE" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --notes "Automated builds for nginx ${NGINX_VERSION}, OpenSSL ${OPENSSL_VERSION}, and OpenSSH ${OPENSSH_VERSION}. Windows packages also include Microsoft's Win32-OpenSSH ${WIN32_OPENSSH_VERSION}." \
             --draft
           gh release edit "$RELEASE_TAG" --draft=false
-
-      - name: Write job summary
-        env:
-          NGINX_VERSION: ${{ steps.versions.outputs.nginx_version }}
-          OPENSSL_VERSION: ${{ steps.versions.outputs.openssl_version }}
-          NEEDS_BUILD: ${{ steps.versions.outputs.needs_build }}
-        run: |
-          if [[ "$NEEDS_BUILD" == "true" ]]; then
-            cat "dist/nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}/MANIFEST" >> "$GITHUB_STEP_SUMMARY"
-            echo >> "$GITHUB_STEP_SUMMARY"
-            echo "Published GitHub Release assets: \`nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}.tar.gz\` and its SHA256 file." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "No upstream update: nginx ${NGINX_VERSION} and OpenSSL ${OPENSSL_VERSION} are already released." >> "$GITHUB_STEP_SUMMARY"
-          fi
