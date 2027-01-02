@@ -152,6 +152,7 @@ jobs:
           NGINX_VERSION: ${{ needs.resolve.outputs.nginx_version }}
           OPENSSL_VERSION: ${{ needs.resolve.outputs.openssl_version }}
           OPENSSH_VERSION: ${{ needs.resolve.outputs.openssh_version }}
+        shell: bash
         run: |
           set -Eeuo pipefail
           PACKAGE_NAME="nginx-build-${NGINX_VERSION}-openssl-${OPENSSL_VERSION}-openssh-${OPENSSH_VERSION}-${BUILD_TARGET}"
@@ -214,7 +215,7 @@ jobs:
           OPENSSH_TAG: ${{ needs.resolve.outputs.openssh_tag }}
           WIN32_OPENSSH_TAG: ${{ needs.resolve.outputs.win32_openssh_tag }}
           BUILD_TARGET: ${{ matrix.target }}
-        shell: C:\cygwin\bin\bash.exe --noprofile --norc -eo pipefail {0}
+        shell: C:\cygwin\bin\bash.exe --noprofile --norc -e {0}
         run: ./build_cygwin.sh "$NGINX_VERSION" "$OPENSSL_VERSION" "$OPENSSH_TAG" "$WIN32_OPENSSH_TAG" "$BUILD_TARGET"
 
       - name: Install MSYS2 make for the nginx Windows build
@@ -252,7 +253,7 @@ jobs:
           OPENSSH_TAG: ${{ needs.resolve.outputs.openssh_tag }}
           WIN32_OPENSSH_TAG: ${{ needs.resolve.outputs.win32_openssh_tag }}
           BUILD_TARGET: ${{ matrix.target }}
-        shell: C:\cygwin\bin\bash.exe --noprofile --norc -eo pipefail {0}
+        shell: C:\cygwin\bin\bash.exe --noprofile --norc -e {0}
         run: ./package_windows.sh "$NGINX_VERSION" "$OPENSSL_VERSION" "$OPENSSH_TAG" "$WIN32_OPENSSH_TAG" "$BUILD_TARGET" "$GITHUB_SHA"
 
       - name: Upload release asset
